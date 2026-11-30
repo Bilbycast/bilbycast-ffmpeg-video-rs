@@ -65,7 +65,7 @@ fn main() {
         // field it replaces. bindgen emits nothing for an allowlisted symbol
         // the headers don't declare, so an older system FFmpeg would fail at
         // link/resolve time rather than here — state the real floor instead.
-        // (The vendored build is unaffected; it is n9.0.2.)
+        // (The vendored build is unaffected; it is n9.0.3.)
         let avcodec = pkg_config::Config::new()
             .atleast_version("61.13.100")
             .probe("libavcodec")
@@ -225,7 +225,7 @@ fn main() {
         // AVFrame.key_frame / .interlaced_frame / .top_field_first were removed
         // in FFmpeg 8.0 (FF_API_FRAME_KEY / FF_API_INTERLACED_FRAME); the
         // replacement is the AV_FRAME_FLAG_* bitmask on AVFrame.flags (present
-        // since 6.1, so this also works on the current n7.1.3 tree).
+        // since 6.1, so this also works on the current n9.0.3 tree).
         .allowlist_var("AV_FRAME_FLAG_.*")
         .allowlist_var("AVERROR.*")
         .allowlist_var("AV_INPUT_BUFFER_PADDING_SIZE")

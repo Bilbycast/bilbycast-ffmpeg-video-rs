@@ -8,7 +8,7 @@
 //! **declares** its reorder depth (`max_num_reorder_frames` in the VUI
 //! `bitstream_restriction`). [`crate::VideoDecoder::open_opts`] seeds
 //! libavcodec's `has_b_frames` from that answer, so the parser is written to
-//! agree with libavcodec's own `ff_h264_decode_seq_parameter_set` (n9.0.2,
+//! agree with libavcodec's own `ff_h264_decode_seq_parameter_set` (n9.0.3,
 //! `libavcodec/h264_ps.c`) rather than with the letter of the specification
 //! wherever the two differ:
 //!

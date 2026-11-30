@@ -14,7 +14,7 @@ Rust wrapper around FFmpeg's libavcodec, libavutil, libswscale, and libopus for 
 
 | Crate | Role |
 |-------|------|
-| **libffmpeg-video-sys** | Raw FFI bindings to FFmpeg via bindgen. Vendored build from `libffmpeg-video-sys/vendor/ffmpeg` (n9.0.2) + `libffmpeg-video-sys/vendor/opus` (v1.6.1). The `system-ffmpeg` alternative needs libavcodec >= 61.13.100 (FFmpeg 7.1) — `probe.rs` calls `avcodec_get_supported_config()`, since n9.0 deletes the `AVCodec::pix_fmts` field it replaces. |
+| **libffmpeg-video-sys** | Raw FFI bindings to FFmpeg via bindgen. Vendored build from `libffmpeg-video-sys/vendor/ffmpeg` (n9.0.3) + `libffmpeg-video-sys/vendor/opus` (v1.6.1). The `system-ffmpeg` alternative needs libavcodec >= 61.13.100 (FFmpeg 7.1) — `probe.rs` calls `avcodec_get_supported_config()`, since n9.0 deletes the `AVCodec::pix_fmts` field it replaces. |
 | **video-codec** | Pure-Rust data types (video/audio codec enums, errors, config). No C dependency. |
 | **video-engine** | Safe wrapper — `VideoDecoder`, `VideoScaler`, `JpegEncoder`, `AudioDecoder`, `AudioEncoder`, `VideoEncoder` (feature-gated), `decode_thumbnail()`, plus the equally public `probe` (host encoder/decoder availability + session-capacity probes) and `vaapi` (`VaapiDevice`, `hw_frames_ctx` allocation, DRM PRIME export) modules. The crate bilbycast-edge depends on. |
 
@@ -193,7 +193,7 @@ Pure Rust, no FFI. `parse_h264_sps(nal)` / `find_h264_sps(annexb)` →
 `mb_adaptive_frame_field`, cropped width / height, VUI sample aspect ratio,
 timing, NAL HRD presence, `pic_struct_present`, `max_num_reorder_frames`), and
 `h264_declared_reorder_depth(annexb)` for the decoder seed above.
-`annexb_nal_units` iterates an Annex B buffer. It mirrors libavcodec n9.0.2's
+`annexb_nal_units` iterates an Annex B buffer. It mirrors libavcodec n9.0.3's
 `ff_h264_decode_seq_parameter_set` rather than the letter of the spec where
 they differ (libavcodec's profile list for the chroma branch; every SPS it
 refuses parses to `None`; the reader stops at the `rbsp_stop_one_bit`, and any

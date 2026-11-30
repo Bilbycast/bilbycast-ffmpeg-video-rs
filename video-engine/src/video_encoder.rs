@@ -93,7 +93,7 @@ pub struct VideoEncoder {
     /// backends and for QSV at `async_depth <= 1` (synchronous mode,
     /// which keeps reusing `self.frame`).
     ///
-    /// Forward-proofing, not load-bearing in the vendored n7.1.3:
+    /// Forward-proofing, not load-bearing in the vendored n9.0.3:
     /// qsvenc's zero-copy submit branch (`av_frame_replace`,
     /// qsvenc.c) is gated on `data[1] - data[0] ==
     /// linesize[0] * FFALIGN(height, height_align)`, which frames from
@@ -250,7 +250,7 @@ fn translate_profile_for_backend(codec: VideoEncoderCodec, profile: &str) -> Opt
     // chroma and bit depth other than 4:2:0 8-bit.
     //
     // Worth knowing before extending the table: on the vendored FFmpeg
-    // (n9.0.2) the value never reaches the encoder. `rkmpp_init_encoder`
+    // (n9.0.3) the value never reaches the encoder. `rkmpp_init_encoder`
     // neither reads `avctx->profile` nor sets `h264:profile` on the
     // `MppEncCfg`, so MPP encodes at its own default whatever is asked for.
     // The mapping is here to keep `avcodec_open2` from failing, and to be
@@ -1034,7 +1034,7 @@ impl VideoEncoder {
 
             // QSV pipelined mode: pre-allocate the input-frame ring (see
             // the `qsv_ring` field doc — forward-proofing against a
-            // future zero-copy qsvenc; n7.1.3 copies every submission).
+            // future zero-copy qsvenc; n9.0.3 copies every submission).
             // `async_depth + 2` slots — the encoder can hold at most
             // `async_depth` submissions in flight, plus slack for the
             // one being packed.
@@ -1426,7 +1426,7 @@ impl VideoEncoder {
     /// `av_frame_get_buffer` against the `nv12` / `p010le` pix_fmt the
     /// QSV branch installed on the codec context). In pipelined mode
     /// (`async_depth > 1`) it rotates through `self.qsv_ring` instead —
-    /// in vendored n7.1.3 qsvenc copies every sysmem submission (see
+    /// in vendored n9.0.3 qsvenc copies every sysmem submission (see
     /// the `qsv_ring` field doc), so the rotation is defence-in-depth
     /// for a future FFmpeg where the zero-copy submit branch becomes
     /// reachable and the encoder holds refs to in-flight frames.
@@ -1451,7 +1451,7 @@ impl VideoEncoder {
         } else {
             let f = self.qsv_ring[self.qsv_ring_idx];
             self.qsv_ring_idx = (self.qsv_ring_idx + 1) % self.qsv_ring.len();
-            // Never fires in vendored n7.1.3 (qsvenc copies every
+            // Never fires in vendored n9.0.3 (qsvenc copies every
             // submission, holds no ref — slots stay writable). If a
             // future FFmpeg starts holding refs deeper than the ring's
             // slack, re-arm the slot with a fresh buffer instead of
