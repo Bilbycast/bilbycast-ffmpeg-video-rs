@@ -66,8 +66,9 @@ pub struct VideoEncoder {
     frame_count: i64,
     extradata: Option<Vec<u8>>,
     /// When set, the next [`encode_frame`](Self::encode_frame) call marks
-    /// its `AVFrame.pict_type = AV_PICTURE_TYPE_I` so the encoder emits an
-    /// IDR for that frame. Cleared automatically once consumed.
+    /// its `AVFrame.pict_type = AV_PICTURE_TYPE_I`, which every backend but
+    /// RKMPP codes as an IDR (see [`Self::force_next_keyframe`]). Cleared
+    /// automatically once consumed.
     force_idr_next: bool,
     /// VAAPI hwdevice for `H264Vaapi` / `HevcVaapi` opens; `None` for
     /// every other backend. Held alongside the codec context so the
@@ -294,6 +295,47 @@ fn translate_profile_for_backend(codec: VideoEncoderCodec, profile: &str) -> Opt
         // av_dict_set without remapping.
         other => other,
     })
+}
+
+/// The private option that makes `codec`'s FFmpeg wrapper code a frame
+/// submitted with `pict_type = AV_PICTURE_TYPE_I` — what
+/// [`VideoEncoder::force_next_keyframe`] arms — as an IDR. `open()` sets it
+/// to `1`. Every one of them defaults to `0` in the vendored n9.0.3, and
+/// what a forced frame becomes without it:
+///
+/// - `h264_nvenc` / `hevc_nvenc` (`forced-idr`, `nvenc.c`):
+///   `NV_ENC_PIC_FLAG_FORCEINTRA`, a non-IDR intra picture without
+///   `AV_PKT_FLAG_KEY` (measured on a GTX 1080 Ti: 1 keyframe in 75 forced
+///   frames).
+/// - `h264_qsv` / `hevc_qsv` (`forced_idr`, `qsvenc.c`): `MFX_FRAMETYPE_I`
+///   without `MFX_FRAMETYPE_IDR` — measured on an Arrow Lake iGPU, a non-IDR
+///   slice (H.264 type 1, HEVC `TRAIL`) with no `AV_PKT_FLAG_KEY`.
+/// - `libx265` (`forced-idr`): `X265_TYPE_I`, which x265 codes as an I slice
+///   in a `TRAIL` picture inside `min-keyint` of the last keyframe. The option
+///   alone is not enough: under x265's default open GOP every keyframe after
+///   the first is written as a CRA (NAL type 21), a forced IDR included, so
+///   `open()` also closes the GOP (`AV_CODEC_FLAG_CLOSED_GOP`) for libx265.
+/// - `libx264` (`forced-idr`): `X264_TYPE_KEYFRAME`, which x264 writes as an
+///   IDR only under a closed GOP. FFmpeg's libx264 defaults to one (`+cgop`
+///   in its codec defaults), so this changes nothing today; it is set so the
+///   guarantee does not rest on that default.
+///
+/// `None` for VAAPI, whose shared hardware-encode layer (`hw_base_encode.c`)
+/// codes every `pict_type = I` request as an IDR with no option, and for
+/// RKMPP, which reads neither the picture type nor the key flag
+/// (`VideoEncoderCodec::honours_forced_keyframe`).
+fn forced_idr_option(codec: VideoEncoderCodec) -> Option<&'static str> {
+    match codec {
+        VideoEncoderCodec::X264
+        | VideoEncoderCodec::X265
+        | VideoEncoderCodec::H264Nvenc
+        | VideoEncoderCodec::HevcNvenc => Some("forced-idr"),
+        VideoEncoderCodec::H264Qsv | VideoEncoderCodec::HevcQsv => Some("forced_idr"),
+        VideoEncoderCodec::H264Vaapi
+        | VideoEncoderCodec::HevcVaapi
+        | VideoEncoderCodec::H264Rkmpp
+        | VideoEncoderCodec::HevcRkmpp => None,
+    }
 }
 
 fn vaapi_sw_format_for(chroma: VideoChroma, bit_depth: u8) -> AVPixelFormat {
@@ -754,6 +796,14 @@ impl VideoEncoder {
             if config.global_header {
                 (*ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
             }
+            // Closed GOP on libx265, whose FFmpeg wrapper (unlike libx264's
+            // and h264_qsv's, which default to `+cgop`) leaves x265's open
+            // GOP on: there every keyframe after the first, a forced IDR
+            // included, is written as a CRA. Closed, a forced keyframe is an
+            // IDR (`forced_idr_option`), and so is every natural one.
+            if config.codec == VideoEncoderCodec::X265 {
+                (*ctx).flags |= AV_CODEC_FLAG_CLOSED_GOP as i32;
+            }
 
             // Codec-private options (preset / profile / tune / level / refs /
             // crf). All four supported backends accept `preset` as a named
@@ -942,6 +992,14 @@ impl VideoEncoder {
                     async_depth_val.as_ptr(),
                     0,
                 );
+            }
+
+            // A forced keyframe (`force_next_keyframe`) must be an IDR:
+            // see `forced_idr_option` for what each wrapper codes otherwise.
+            if let Some(name) = forced_idr_option(config.codec) {
+                let key = std::ffi::CString::new(name).unwrap();
+                let val = std::ffi::CString::new("1").unwrap();
+                av_dict_set(&mut opts, key.as_ptr(), val.as_ptr(), 0);
             }
 
             let ret = avcodec_open2(ctx, codec_ptr, &mut opts);
@@ -1240,32 +1298,41 @@ impl VideoEncoder {
         self.extradata.as_deref()
     }
 
-    /// Arm a one-shot IDR request on the next encoded frame.
+    /// Arm a one-shot IDR request on the next encoded frame, and say whether
+    /// this backend will honour it
+    /// ([`VideoEncoderCodec::honours_forced_keyframe`]).
     ///
     /// The next call to [`encode_frame`](Self::encode_frame) marks its
     /// `AVFrame.pict_type = AV_PICTURE_TYPE_I` before sending to the
-    /// encoder, which causes libx264 / libx265 / NVENC to emit an IDR for
-    /// that frame regardless of the configured GOP position. The flag is
-    /// consumed by the next encode call; subsequent frames revert to the
-    /// encoder's normal rate-control-driven frame-type decisions.
+    /// encoder, which libx264, libx265, NVENC, QSV and VAAPI code as an IDR
+    /// (with `AV_PKT_FLAG_KEY`) regardless of the configured GOP position.
+    /// On all but VAAPI that holds only because [`open`](Self::open) sets the
+    /// wrapper's forced-IDR option (`forced_idr_option`); up to
+    /// video-engine 0.18.0 it did not, and NVENC coded the frame as a non-IDR
+    /// intra picture, QSV as a non-IDR I frame and libx265 as a non-IDR I
+    /// picture (with the option alone, under x265's open GOP, a CRA). The
+    /// flag is consumed by the next encode call; subsequent frames revert to
+    /// the encoder's normal rate-control-driven frame-type decisions.
     ///
     /// Used by the seamless input-switch path: when a flow switches to a
     /// different re-encoded input, the new input's encoder needs to emit a
     /// keyframe so downstream decoders can resync immediately instead of
     /// waiting up to a full GOP for the next natural IDR.
     ///
-    /// **RKMPP limitation:** the Rockchip MPP encoders (`h264_rkmpp` /
-    /// `hevc_rkmpp`) do **not** honour `AVFrame.pict_type = AV_PICTURE_TYPE_I`
-    /// — upstream `rkmppenc.c` only *reads* `KEY_OUTPUT_INTRA` off the output
-    /// packet meta to tag keyframes; it exposes no input-side forced-IDR path
-    /// through avcodec (forcing an IDR needs the out-of-band MPP control call
-    /// `MPP_ENC_SET_IDR_FRAME`). So on RKMPP this is a silent no-op and an
-    /// input switch resyncs on the encoder's next GOP IDR rather than
-    /// immediately. Keep `gop_size` modest on Rockchip flows if fast
-    /// switch-in is required. Tracked as a follow-up (needs a vendored
-    /// rkmppenc patch, hardware-verified on an RK3568/RK3588 board).
-    pub fn force_next_keyframe(&mut self) {
+    /// **RKMPP: a no-op, and this returns `false`.** The Rockchip MPP
+    /// encoders (`h264_rkmpp` / `hevc_rkmpp`) do **not** honour
+    /// `AVFrame.pict_type = AV_PICTURE_TYPE_I` — upstream `rkmppenc.c` only
+    /// *reads* `KEY_OUTPUT_INTRA` off the output packet meta to tag
+    /// keyframes; it exposes no input-side forced-IDR path through avcodec
+    /// (forcing an IDR needs the out-of-band MPP control call
+    /// `MPP_ENC_SET_IDR_FRAME`). So on RKMPP an input switch resyncs on the
+    /// encoder's next GOP IDR rather than immediately. Keep `gop_size` modest
+    /// on Rockchip flows if fast switch-in is required. Tracked as a
+    /// follow-up (needs a vendored rkmppenc patch, hardware-verified on an
+    /// RK3568/RK3588 board).
+    pub fn force_next_keyframe(&mut self) -> bool {
         self.force_idr_next = true;
+        self.codec.honours_forced_keyframe()
     }
 
     /// Encode one decoded YUV-4:2:0 frame.
@@ -1394,8 +1461,9 @@ impl VideoEncoder {
         self.frame_count = (*self.frame).pts + 1;
         stamp_field_flags(self.frame, self.field_order);
 
-        // One-shot IDR request: libx264 / libx265 / NVENC all honour
-        // `pict_type = I` by emitting an IDR for that frame. Required
+        // One-shot IDR request: libx264, libx265 and NVENC (this path's
+        // backends) code `pict_type = I` as an IDR, given the forced-IDR
+        // option `open` set (`forced_idr_option`). Required
         // for seamless input switching — the downstream decoder needs
         // a keyframe on the first frame after a switch, regardless of
         // where we are in the current GOP. Always reset to NONE on
@@ -2590,5 +2658,294 @@ mod tests {
         let flushed = enc.flush().expect("flush");
         total += flushed.len();
         assert!(total > 0, "expected at least one encoded frame");
+    }
+
+    const ALL_ENCODERS: [VideoEncoderCodec; 10] = [
+        VideoEncoderCodec::X264,
+        VideoEncoderCodec::X265,
+        VideoEncoderCodec::H264Nvenc,
+        VideoEncoderCodec::HevcNvenc,
+        VideoEncoderCodec::H264Qsv,
+        VideoEncoderCodec::HevcQsv,
+        VideoEncoderCodec::H264Vaapi,
+        VideoEncoderCodec::HevcVaapi,
+        VideoEncoderCodec::H264Rkmpp,
+        VideoEncoderCodec::HevcRkmpp,
+    ];
+
+    /// Whether this build carries `codec`'s `video-encoder-*` feature.
+    fn built_with(codec: VideoEncoderCodec) -> bool {
+        match codec {
+            VideoEncoderCodec::X264 => cfg!(feature = "video-encoder-x264"),
+            VideoEncoderCodec::X265 => cfg!(feature = "video-encoder-x265"),
+            VideoEncoderCodec::H264Nvenc | VideoEncoderCodec::HevcNvenc => {
+                cfg!(feature = "video-encoder-nvenc")
+            }
+            VideoEncoderCodec::H264Qsv | VideoEncoderCodec::HevcQsv => {
+                cfg!(feature = "video-encoder-qsv")
+            }
+            VideoEncoderCodec::H264Vaapi | VideoEncoderCodec::HevcVaapi => {
+                cfg!(feature = "video-encoder-vaapi")
+            }
+            VideoEncoderCodec::H264Rkmpp | VideoEncoderCodec::HevcRkmpp => {
+                cfg!(feature = "video-encoder-rkmpp")
+            }
+        }
+    }
+
+    #[test]
+    fn every_backend_that_honours_a_forced_keyframe_is_opened_for_an_idr() {
+        // VAAPI's shared hardware-encode layer makes any `pict_type = I`
+        // request an IDR by itself; every other backend that honours the
+        // request needs its wrapper's option set at open, and RKMPP, which
+        // ignores it, gets none.
+        for codec in ALL_ENCODERS {
+            let option = forced_idr_option(codec);
+            if matches!(codec, VideoEncoderCodec::H264Vaapi | VideoEncoderCodec::HevcVaapi) {
+                assert_eq!(option, None, "{codec:?}");
+                assert!(codec.honours_forced_keyframe(), "{codec:?}");
+            } else {
+                assert_eq!(option.is_some(), codec.honours_forced_keyframe(), "{codec:?}");
+            }
+        }
+    }
+
+    /// `av_opt_set(ctx, name, "1", AV_OPT_SEARCH_CHILDREN)` on an allocated,
+    /// unopened context of `codec` — 0 when `name` is one of its options.
+    unsafe fn set_private_option(codec: VideoEncoderCodec, name: &str) -> i32 {
+        /// `libavutil/opt.h`: search the codec's private options too.
+        const AV_OPT_SEARCH_CHILDREN: i32 = 1;
+        let encoder_name = std::ffi::CString::new(codec.ffmpeg_name()).unwrap();
+        let encoder = avcodec_find_encoder_by_name(encoder_name.as_ptr());
+        assert!(!encoder.is_null(), "{codec:?} is built in, but FFmpeg has no {codec}");
+        let mut ctx = avcodec_alloc_context3(encoder);
+        assert!(!ctx.is_null());
+        let key = std::ffi::CString::new(name).unwrap();
+        let val = std::ffi::CString::new("1").unwrap();
+        let ret = av_opt_set(ctx.cast(), key.as_ptr(), val.as_ptr(), AV_OPT_SEARCH_CHILDREN);
+        avcodec_free_context(&mut ctx);
+        ret
+    }
+
+    /// Each `forced_idr_option` is a real private option of its encoder in
+    /// the vendored FFmpeg. `avcodec_open2` leaves an option it does not know
+    /// in the dictionary without a word, so a misspelling — NVENC and x26x say
+    /// `forced-idr`, QSV `forced_idr` — would undo the fix silently. Needs no
+    /// hardware: the context is allocated, never opened, so NVENC is checked
+    /// on a host without an NVIDIA GPU.
+    #[test]
+    fn forced_idr_options_are_spelled_as_the_vendored_wrappers_spell_them() {
+        let mut checked = Vec::new();
+        for codec in ALL_ENCODERS {
+            let Some(option) = forced_idr_option(codec) else { continue };
+            if !built_with(codec) {
+                continue;
+            }
+            let other = if option == "forced-idr" { "forced_idr" } else { "forced-idr" };
+            // SAFETY: the helper allocates and frees its own context.
+            let (ret, other_ret) =
+                unsafe { (set_private_option(codec, option), set_private_option(codec, other)) };
+            assert_eq!(ret, 0, "{codec} has no option {option:?}");
+            assert!(other_ret < 0, "{codec} also takes {other:?}: the check proves nothing");
+            checked.push(codec);
+        }
+        eprintln!("forced-IDR option spelling checked on {checked:?}");
+    }
+
+    /// The frame `force_next_keyframe` lands on.
+    const FORCE_AT: i64 = 10;
+
+    /// Whether a packet's first VCL NAL unit is an IDR: H.264 type 5, HEVC
+    /// `IDR_W_RADL` (19) or `IDR_N_LP` (20). Also the NAL types, for the
+    /// failure message.
+    fn idr_nal_types(codec: VideoEncoderCodec, data: &[u8]) -> (bool, Vec<u8>) {
+        let hevc = codec.family() == video_codec::VideoCodec::Hevc;
+        let types: Vec<u8> = crate::h264_sps::annexb_nal_units(data)
+            .filter_map(|n| n.first())
+            .map(|b| if hevc { (b >> 1) & 0x3f } else { b & 0x1f })
+            .collect();
+        let idr = types.iter().any(|&t| if hevc { t == 19 || t == 20 } else { t == 5 });
+        (idr, types)
+    }
+
+    /// One coded packet, as [`forced_keyframe_run`] reads it.
+    #[derive(Clone)]
+    struct CodedPacket {
+        pts: i64,
+        keyframe: bool,
+        idr: bool,
+        nal_types: Vec<u8>,
+    }
+
+    /// Encode 30 frames of a moving 320x240 ramp on `codec` (GOP 250,
+    /// `b_frames` B-frames), forcing a keyframe before frame [`FORCE_AT`]
+    /// when `force`. `None` when the backend does not open on this host.
+    fn forced_keyframe_run(
+        codec: VideoEncoderCodec,
+        b_frames: u8,
+        force: bool,
+    ) -> Option<Vec<CodedPacket>> {
+        let (w, h) = (320usize, 240usize);
+        let cfg = VideoEncoderConfig {
+            codec,
+            width: w as u32,
+            height: h as u32,
+            fps_num: 25,
+            fps_den: 1,
+            bitrate_kbps: 800,
+            gop_size: 250,
+            max_b_frames: b_frames,
+            // `zerolatency` is an x264 / x265 tune, and one without B-frames
+            // (x265 refuses the open on both); NVENC refuses it outright (the
+            // edge strips it per backend the same way).
+            tune: if b_frames == 0
+                && matches!(codec, VideoEncoderCodec::X264 | VideoEncoderCodec::X265)
+            {
+                "zerolatency".into()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        let mut enc = match VideoEncoder::open(&cfg) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("{codec} with {b_frames} B-frames does not open on this host ({e}); not checked");
+                return None;
+            }
+        };
+        let mut packets = Vec::new();
+        for i in 0..30i64 {
+            let y: Vec<u8> = (0..w * h)
+                .map(|p| ((p % w + p / w + i as usize * 7) % 220 + 16) as u8)
+                .collect();
+            let u = vec![128u8; (w / 2) * (h / 2)];
+            let v = vec![128u8; (w / 2) * (h / 2)];
+            if force && i == FORCE_AT {
+                assert!(enc.force_next_keyframe(), "{codec} says it ignores the request");
+            }
+            let coded = enc.encode_frame(&y, w, &u, w / 2, &v, w / 2, Some(i));
+            packets.extend(coded.expect("encode"));
+        }
+        packets.extend(enc.flush().expect("flush"));
+        Some(
+            packets
+                .iter()
+                .map(|p| {
+                    let (idr, nal_types) = idr_nal_types(codec, &p.data);
+                    CodedPacket { pts: p.pts, keyframe: p.keyframe, idr, nal_types }
+                })
+                .collect(),
+        )
+    }
+
+    /// ffmpeg-video-rs#7: a forced keyframe must be an IDR, not the non-IDR
+    /// intra picture NVENC codes without `forced-idr`, QSV's non-IDR I frame
+    /// without `forced_idr`, or libx265's `TRAIL` I picture (no `forced-idr`)
+    /// or CRA (open GOP). With and without B-frames, on every backend this
+    /// build carries that opens on this host; the CPU encoders always open,
+    /// so a build with them always checks them. NVENC needs an NVIDIA GPU and
+    /// is skipped without one (its option is still checked above).
+    #[test]
+    fn a_forced_keyframe_is_an_idr_on_every_backend_that_honours_it() {
+        let mut checked = Vec::new();
+        for codec in ALL_ENCODERS {
+            if !built_with(codec) || !codec.honours_forced_keyframe() {
+                continue;
+            }
+            for b_frames in [0, 2] {
+                let Some(unforced) = forced_keyframe_run(codec, b_frames, false) else {
+                    continue;
+                };
+                let forced =
+                    forced_keyframe_run(codec, b_frames, true).expect("opened a moment ago");
+                let at = |run: &[CodedPacket], pts: i64| {
+                    run.iter()
+                        .find(|p| p.pts == pts)
+                        .cloned()
+                        .unwrap_or_else(|| panic!("{codec} bf={b_frames}: no packet for frame {pts}"))
+                };
+                let unforced = at(&unforced, FORCE_AT);
+                assert!(
+                    !unforced.idr,
+                    "{codec} bf={b_frames}: frame {FORCE_AT} is an IDR unasked \
+                     ({:?}), so this run proves nothing",
+                    unforced.nal_types
+                );
+                let forced_frame = at(&forced, FORCE_AT);
+                assert!(
+                    forced_frame.idr,
+                    "{codec} bf={b_frames}: the forced frame {FORCE_AT} is not an IDR: NAL types {:?}",
+                    forced_frame.nal_types
+                );
+                assert!(
+                    forced_frame.keyframe,
+                    "{codec} bf={b_frames}: the forced IDR is not flagged a keyframe"
+                );
+                let next = at(&forced, FORCE_AT + 1);
+                assert!(
+                    !next.idr,
+                    "{codec} bf={b_frames}: the request outlived its frame ({:?})",
+                    next.nal_types
+                );
+                checked.push((codec, b_frames));
+            }
+        }
+        for codec in [VideoEncoderCodec::X264, VideoEncoderCodec::X265] {
+            for b_frames in [0, 2] {
+                assert!(
+                    !built_with(codec) || checked.contains(&(codec, b_frames)),
+                    "{codec} with {b_frames} B-frames was not checked"
+                );
+            }
+        }
+        eprintln!("forced keyframe coded as an IDR on (backend, B-frames) {checked:?}");
+    }
+
+    /// libx265 is opened closed-GOP, so its natural keyframes are IDRs too —
+    /// under x265's own open GOP, which FFmpeg's libx265 leaves on, every one
+    /// after the first was a CRA.
+    #[cfg(feature = "video-encoder-x265")]
+    #[test]
+    fn x265_codes_every_keyframe_as_an_idr() {
+        for b_frames in [0u8, 2] {
+            let cfg = VideoEncoderConfig {
+                codec: VideoEncoderCodec::X265,
+                width: 320,
+                height: 240,
+                fps_num: 25,
+                fps_den: 1,
+                bitrate_kbps: 800,
+                gop_size: 10,
+                max_b_frames: b_frames,
+                tune: if b_frames == 0 { "zerolatency".into() } else { String::new() },
+                ..Default::default()
+            };
+            let mut enc = VideoEncoder::open(&cfg).expect("open x265");
+            let (w, h) = (320usize, 240usize);
+            let mut packets = Vec::new();
+            for i in 0..40usize {
+                let y: Vec<u8> =
+                    (0..w * h).map(|p| ((p % w + p / w + i * 7) % 220 + 16) as u8).collect();
+                let c = vec![128u8; (w / 2) * (h / 2)];
+                let coded = enc.encode_frame(&y, w, &c, w / 2, &c, w / 2, Some(i as i64));
+                packets.extend(coded.expect("encode"));
+            }
+            packets.extend(enc.flush().expect("flush"));
+            let keyframes: Vec<_> = packets.iter().filter(|p| p.keyframe).collect();
+            assert!(
+                keyframes.len() >= 3,
+                "bf={b_frames}: {} keyframes in 40 frames at GOP 10",
+                keyframes.len()
+            );
+            for p in keyframes {
+                let (idr, types) = idr_nal_types(VideoEncoderCodec::X265, &p.data);
+                assert!(
+                    idr,
+                    "bf={b_frames}: keyframe at pts {} is not an IDR: NAL types {types:?}",
+                    p.pts
+                );
+            }
+        }
     }
 }

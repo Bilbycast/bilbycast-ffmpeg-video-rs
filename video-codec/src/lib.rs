@@ -390,6 +390,30 @@ impl VideoEncoderCodec {
         )
     }
 
+    /// Whether `VideoEncoder::force_next_keyframe` makes this backend's next
+    /// frame an IDR. A property of the FFmpeg wrapper, not of the host:
+    ///
+    /// - `X264`, `X265`, `H264Nvenc` / `HevcNvenc`, `H264Qsv` / `HevcQsv`:
+    ///   yes, because `VideoEncoder::open` sets the wrapper's forced-IDR
+    ///   option (`forced-idr`, `forced_idr` on QSV) and opens libx265
+    ///   closed-GOP. Without them NVENC codes the forced frame as a non-IDR
+    ///   intra picture, QSV as a non-IDR I frame, and libx265 as a non-IDR I
+    ///   picture (with the option but x265's default open GOP, a CRA). Up to
+    ///   video-engine 0.18.0, which set neither, that is what they did.
+    /// - `H264Vaapi` / `HevcVaapi`: yes, with no option — the shared hardware
+    ///   encode layer codes a forced intra request as an IDR.
+    /// - `H264Rkmpp` / `HevcRkmpp`: **no**. FFmpeg's `rkmppenc.c` reads
+    ///   neither the frame's picture type nor its key flag; forcing an IDR
+    ///   there needs MPP's out-of-band `MPP_ENC_SET_IDR_FRAME` control, which
+    ///   the wrapper does not expose. The request is a no-op and the stream
+    ///   resyncs on the encoder's next GOP IDR.
+    pub fn honours_forced_keyframe(self) -> bool {
+        !matches!(
+            self,
+            VideoEncoderCodec::H264Rkmpp | VideoEncoderCodec::HevcRkmpp
+        )
+    }
+
     /// FFmpeg encoder name passed to `avcodec_find_encoder_by_name`.
     pub fn ffmpeg_name(self) -> &'static str {
         match self {
@@ -953,6 +977,22 @@ mod tests {
             ]
         );
         assert!(capable.iter().all(|c| c.family() == VideoCodec::H264));
+    }
+
+    #[test]
+    fn only_rkmpp_ignores_a_forced_keyframe() {
+        // rkmppenc.c has no input-side forced-IDR path; every other wrapper
+        // codes a forced frame as an IDR once `VideoEncoder::open` has set
+        // its option (VAAPI needs none). A backend wrongly listed here would
+        // have callers (a WebRTC PLI, an input switch) wait out a GOP.
+        let ignoring: Vec<_> = ALL_ENCODERS
+            .into_iter()
+            .filter(|c| !c.honours_forced_keyframe())
+            .collect();
+        assert_eq!(
+            ignoring,
+            vec![VideoEncoderCodec::H264Rkmpp, VideoEncoderCodec::HevcRkmpp]
+        );
     }
 
     #[test]

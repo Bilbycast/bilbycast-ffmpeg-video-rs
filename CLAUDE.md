@@ -306,6 +306,29 @@ tune, level, full colorimetry passthrough (primaries / transfer / matrix
 input-switch IDR injection. Scaler integration in `bilbycast-edge`
 handles arbitrary input → target-resolution conversion before encode.
 
+**Forced keyframes** (`force_next_keyframe()`, which returns
+`VideoEncoderCodec::honours_forced_keyframe()`): the next frame goes in with
+`pict_type = AV_PICTURE_TYPE_I`, and comes out an IDR with `AV_PKT_FLAG_KEY`
+on libx264, libx265, NVENC, QSV and VAAPI. On all but VAAPI (whose
+`hw_base_encode.c` makes any intra request an IDR) that holds only because
+`open()` sets the wrapper's forced-IDR option (`forced_idr_option`:
+`forced-idr`, or `forced_idr` on QSV — each defaults to 0) and opens libx265
+with `AV_CODEC_FLAG_CLOSED_GOP`: FFmpeg's libx265 leaves x265's open GOP on,
+under which every keyframe after the first — a forced IDR included — is
+written as a CRA. That also makes libx265's natural keyframes IDRs. Up to
+video-engine 0.18.0 neither was set (ffmpeg-video-rs#7), and a forced frame
+was a non-IDR intra picture on NVENC (1 keyframe in 75 forced frames on a GTX
+1080 Ti), a non-IDR I frame on QSV and a `TRAIL` I picture on libx265
+(measured here on the Arrow Lake iGPU and x265 4.1); libx264 was already
+right, because FFmpeg's libx264 defaults to `+cgop`. **RKMPP is a no-op**
+(`honours_forced_keyframe()` is `false`): `rkmppenc.c` reads neither the
+picture type nor the key flag, and forcing an IDR needs MPP's out-of-band
+`MPP_ENC_SET_IDR_FRAME`. `a_forced_keyframe_is_an_idr_on_every_backend_that_honours_it`
+checks every built backend that opens on the host by its NAL types, with and
+without B-frames; `forced_idr_options_are_spelled_as_the_vendored_wrappers_spell_them`
+checks the option names against the vendored FFmpeg with no hardware, which is
+all NVENC gets on a host without an NVIDIA GPU.
+
 **Backend pixel-format matrix** (rejection happens at `open()` so
 operators get a clear error, not opaque `avcodec_open2` EINVAL):
 
