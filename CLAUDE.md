@@ -318,8 +318,14 @@ under which every keyframe after the first — a forced IDR included — is
 written as a CRA. That also makes libx265's natural keyframes IDRs. Up to
 video-engine 0.18.0 neither was set (ffmpeg-video-rs#7), and a forced frame
 was a non-IDR intra picture on NVENC (1 keyframe in 75 forced frames on a GTX
-1080 Ti), a non-IDR I frame on QSV and a `TRAIL` I picture on libx265
-(measured here on the Arrow Lake iGPU and x265 4.1); libx264 was already
+1080 Ti) and a non-IDR I frame on QSV, neither flagged a keyframe. On libx265
+it was a `TRAIL` I picture, not flagged one, inside x265's `min-keyint` of the
+last keyframe (min(fps, GOP / 10) frames: 5 at a two-second GOP at 25 fps),
+and past it a CRA, flagged a keyframe but with leading pictures that reference
+the pictures before it; its natural keyframes after the first were CRAs too
+(measured here on the Arrow Lake iGPU and x265 4.1). libx265 needs both
+settings: the option makes a request inside `min-keyint` a keyframe, the
+closed GOP makes every keyframe an IDR. libx264 was already
 right, because FFmpeg's libx264 defaults to `+cgop`. **RKMPP is a no-op**
 (`honours_forced_keyframe()` is `false`): `rkmppenc.c` reads neither the
 picture type nor the key flag, and forcing an IDR needs MPP's out-of-band

@@ -397,9 +397,11 @@ impl VideoEncoderCodec {
     ///   yes, because `VideoEncoder::open` sets the wrapper's forced-IDR
     ///   option (`forced-idr`, `forced_idr` on QSV) and opens libx265
     ///   closed-GOP. Without them NVENC codes the forced frame as a non-IDR
-    ///   intra picture, QSV as a non-IDR I frame, and libx265 as a non-IDR I
-    ///   picture (with the option but x265's default open GOP, a CRA). Up to
-    ///   video-engine 0.18.0, which set neither, that is what they did.
+    ///   intra picture and QSV as a non-IDR I frame, and libx265 as a non-IDR
+    ///   I picture inside x265's `min-keyint` of the last keyframe and a CRA
+    ///   (a keyframe with leading pictures) past it; with the option but
+    ///   x265's default open GOP, a CRA either way. Up to video-engine
+    ///   0.18.0, which set neither, that is what they did.
     /// - `H264Vaapi` / `HevcVaapi`: yes, with no option — the shared hardware
     ///   encode layer codes a forced intra request as an IDR.
     /// - `H264Rkmpp` / `HevcRkmpp`: **no**. FFmpeg's `rkmppenc.c` reads

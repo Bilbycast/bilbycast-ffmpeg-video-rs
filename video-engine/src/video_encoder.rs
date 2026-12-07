@@ -311,10 +311,13 @@ fn translate_profile_for_backend(codec: VideoEncoderCodec, profile: &str) -> Opt
 ///   without `MFX_FRAMETYPE_IDR` — measured on an Arrow Lake iGPU, a non-IDR
 ///   slice (H.264 type 1, HEVC `TRAIL`) with no `AV_PKT_FLAG_KEY`.
 /// - `libx265` (`forced-idr`): `X265_TYPE_I`, which x265 codes as an I slice
-///   in a `TRAIL` picture inside `min-keyint` of the last keyframe. The option
-///   alone is not enough: under x265's default open GOP every keyframe after
-///   the first is written as a CRA (NAL type 21), a forced IDR included, so
-///   `open()` also closes the GOP (`AV_CODEC_FLAG_CLOSED_GOP`) for libx265.
+///   in a `TRAIL` picture with no `AV_PKT_FLAG_KEY` inside `min-keyint` of
+///   the last keyframe (x265's default: min(fps, GOP / 10) frames), and past
+///   it, under x265's default open GOP, as a CRA (NAL type 21, flagged a
+///   keyframe, with leading pictures). The option alone is not enough: under
+///   that open GOP every keyframe after the first is written as a CRA, a
+///   forced IDR included, so `open()` also closes the GOP
+///   (`AV_CODEC_FLAG_CLOSED_GOP`) for libx265.
 /// - `libx264` (`forced-idr`): `X264_TYPE_KEYFRAME`, which x264 writes as an
 ///   IDR only under a closed GOP. FFmpeg's libx264 defaults to one (`+cgop`
 ///   in its codec defaults), so this changes nothing today; it is set so the
@@ -1309,10 +1312,12 @@ impl VideoEncoder {
     /// On all but VAAPI that holds only because [`open`](Self::open) sets the
     /// wrapper's forced-IDR option (`forced_idr_option`); up to
     /// video-engine 0.18.0 it did not, and NVENC coded the frame as a non-IDR
-    /// intra picture, QSV as a non-IDR I frame and libx265 as a non-IDR I
-    /// picture (with the option alone, under x265's open GOP, a CRA). The
-    /// flag is consumed by the next encode call; subsequent frames revert to
-    /// the encoder's normal rate-control-driven frame-type decisions.
+    /// intra picture and QSV as a non-IDR I frame, neither flagged a
+    /// keyframe, while libx265 coded a non-IDR I picture, not flagged one,
+    /// inside x265's `min-keyint` of the last keyframe and a CRA past it (with
+    /// the option alone, under x265's open GOP, a CRA either way). The flag is
+    /// consumed by the next encode call; subsequent frames revert to the
+    /// encoder's normal rate-control-driven frame-type decisions.
     ///
     /// Used by the seamless input-switch path: when a flow switches to a
     /// different re-encoded input, the new input's encoder needs to emit a
